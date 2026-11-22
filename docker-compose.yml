@@ -1,0 +1,129 @@
+version: "3.8"
+
+services:
+  # ============================================================================
+  # Log Aggregation: Grafana Loki
+  # Stores syslog and events on the ReadyNAS 10TB NFS mount
+  # ============================================================================
+  loki:
+    image: grafana/loki:latest
+    container_name: loki
+    restart: unless-stopped
+    command: -config.file=/etc/loki/local-config.yaml
+    volumes:
+      - ./loki/loki-config.yml:/etc/loki/local-config.yaml:ro
+      - ${LOKI_STORAGE_DIR:-/mnt/nas-monitoring/loki}:/loki
+    ports:
+      - "3100:3100"
+    networks:
+      - monitoring
+
+  # ============================================================================
+  # Syslog Ingestion: Grafana Promtail
+  # Receives Omada SDN Syslog on UDP/TCP Port 514 and streams to Loki
+  # ============================================================================
+  promtail:
+    image: grafana/promtail:latest
+    container_name: promtail
+    restart: unless-stopped
+    command: -config.file=/etc/promtail/config.yml
+    volumes:
+      - ./promtail/promtail-config.yml:/etc/promtail/config.yml:ro
+      - /var/log:/var/log:ro
+    ports:
+      - "514:1514/udp"
+      - "514:1514/tcp"
+    depends_on:
+      - loki
+    networks:
+      - monitoring
+
+  # ============================================================================
+  # Time-Series Metrics: Prometheus
+  # Long-term TSDB storage mounted to ReadyNAS 10TB NFS
+  # ============================================================================
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=${PROMETHEUS_RETENTION_TIME:-365d}"
+      - "--storage.tsdb.wal-compression"
+      - "--web.enable-lifecycle"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ${PROMETHEUS_STORAGE_DIR:-/mnt/nas-monitoring/prometheus}:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - monitoring
+
+  # ============================================================================
+  # Omada SDN Exporter
+  # Scrapes ER7206, switches, APs, and client telemetry from the OC200 API
+  # ============================================================================
+  omada-exporter:
+    image: chrivers/omada-exporter:latest
+    container_name: omada-exporter
+    restart: unless-stopped
+    environment:
+      - OMADA_HOST=${OMADA_HOST:-https://10.128.42.2:443}
+      - OMADA_SITE=${OMADA_SITE:-WHENHOF}
+      - OMADA_USER=${OMADA_USER}
+      - OMADA_PASS=${OMADA_PASS}
+      - OMADA_INSECURE=${OMADA_INSECURE:-true}
+    ports:
+      - "9202:9202"
+    networks:
+      - monitoring
+
+  # ============================================================================
+  # Host System Metrics: Node Exporter
+  # Exposes CPU, RAM, disk I/O, and network stats for 10.128.53.10
+  # ============================================================================
+  node-exporter:
+    image: prom/node-exporter:latest
+    container_name: node-exporter
+    restart: unless-stopped
+    command:
+      - "--path.procfs=/host/proc"
+      - "--path.rootfs=/rootfs"
+      - "--path.sysfs=/host/sys"
+      - "--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)"
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+    ports:
+      - "9100:9100"
+    networks:
+      - monitoring
+
+  # ============================================================================
+  # Unified Dashboard: Grafana
+  # Visualizes both Prometheus metrics and Loki logs on a single pane of glass
+  # ============================================================================
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    restart: unless-stopped
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
+      - GF_SERVER_ROOT_URL=${GRAFANA_SERVER_ROOT_URL:-http://localhost:3000/}
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./data/grafana:/var/lib/grafana  # Kept on local SSD for fast SQLite transactions
+    ports:
+      - "3000:3000"
+    depends_on:
+      - loki
+      - prometheus
+    networks:
+      - monitoring
+
+networks:
+  monitoring:
+    driver: bridge
