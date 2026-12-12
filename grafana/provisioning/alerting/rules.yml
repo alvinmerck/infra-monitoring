@@ -1,0 +1,356 @@
+apiVersion: 1
+
+groups:
+  # ============================================================================
+  # Scrape Target & Linux Host Alerts
+  # ============================================================================
+  - orgId: 1
+    name: node_alerts
+    folder: Infrastructure
+    interval: 1m
+    rules:
+      - uid: target-down
+        title: "TargetDown"
+        condition: C
+        for: 2m
+        noDataState: Alerting
+        execErrState: Error
+        labels:
+          severity: critical
+        annotations:
+          summary: "Scrape target {{ $labels.job }} / {{ $labels.instance }} is down"
+          description: "VictoriaMetrics has failed to scrape {{ $labels.instance }} (job={{ $labels.job }}) for more than 2 minutes."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: victoriametrics
+            model:
+              expr: "up"
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [1], type: lt }
+
+      - uid: host-high-cpu
+        title: "HostHighCpuLoad"
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: warning
+        annotations:
+          summary: "High CPU usage on {{ $labels.host }}"
+          description: "CPU usage on {{ $labels.host }} ({{ $labels.instance }}) has exceeded 85% for 5 minutes."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: victoriametrics
+            model:
+              expr: '100 - (avg by(host, instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100)'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [85], type: gt }
+
+      - uid: host-low-memory
+        title: "HostLowMemory"
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: warning
+        annotations:
+          summary: "Low available memory on {{ $labels.host }}"
+          description: "Available memory on {{ $labels.host }} is below 10% for 5 minutes."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: victoriametrics
+            model:
+              expr: "(node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100"
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [10], type: lt }
+
+      - uid: host-high-swap
+        title: "HostHighSwapUsage"
+        condition: C
+        for: 10m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: warning
+        annotations:
+          summary: "High swap usage on {{ $labels.host }}"
+          description: "Swap utilization on {{ $labels.host }} is above 60%. Check for memory pressure."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: victoriametrics
+            model:
+              expr: "((node_memory_SwapTotal_bytes - node_memory_SwapFree_bytes) / (node_memory_SwapTotal_bytes > 0)) * 100"
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [60], type: gt }
+
+      - uid: host-disk-warning
+        title: "HostDiskSpaceWarning"
+        condition: C
+        for: 10m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: warning
+        annotations:
+          summary: "Disk space > 80% on {{ $labels.host }} ({{ $labels.mountpoint }})"
+          description: "Filesystem {{ $labels.mountpoint }} on {{ $labels.host }} is over 80% full."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: victoriametrics
+            model:
+              expr: '(1 - (node_filesystem_avail_bytes{fstype!~"tmpfs|ramfs|overlay|squashfs|nsfs",mountpoint!~"^/(run|proc|sys|dev)(/.*|$)"} / node_filesystem_size_bytes{fstype!~"tmpfs|ramfs|overlay|squashfs|nsfs",mountpoint!~"^/(run|proc|sys|dev)(/.*|$)"})) * 100'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [80], type: gt }
+
+      - uid: host-disk-fill-24h
+        title: "HostDiskWillFillIn24Hours"
+        condition: C
+        for: 30m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: critical
+        annotations:
+          summary: "Root disk predicted to fill in 24h on {{ $labels.host }}"
+          description: "Based on the last 2 hours of growth, root filesystem on {{ $labels.host }} will exhaust space within 24 hours."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 7200, to: 0 }
+            datasourceUid: victoriametrics
+            model:
+              expr: 'predict_linear(node_filesystem_avail_bytes{mountpoint="/"}[2h], 24*3600)'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [0], type: lt }
+
+      - uid: host-fs-readonly
+        title: "HostFilesystemReadOnly"
+        condition: C
+        for: 1m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: critical
+        annotations:
+          summary: "Read-only filesystem detected on {{ $labels.host }} ({{ $labels.mountpoint }})"
+          description: "Filesystem {{ $labels.mountpoint }} on {{ $labels.host }} has remounted read-only."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: victoriametrics
+            model:
+              expr: 'node_filesystem_readonly{fstype!~"tmpfs|ramfs|overlay|squashfs|nsfs",mountpoint!~"^/(run|proc|sys|dev)(/.*|$)"}'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [0], type: gt }
+
+  # ============================================================================
+  # Proxmox VE Hypervisor, Guest & Storage Alerts (via pve-exporter)
+  # ============================================================================
+  - orgId: 1
+    name: proxmox_alerts
+    folder: Infrastructure
+    interval: 1m
+    rules:
+      - uid: pve-node-down
+        title: "ProxmoxNodeDown"
+        condition: C
+        for: 2m
+        noDataState: Alerting
+        execErrState: Error
+        labels:
+          severity: critical
+        annotations:
+          summary: "Proxmox node pve-01 is unreachable"
+          description: "pve-exporter reports node/pve-01 as down for more than 2 minutes."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: victoriametrics
+            model:
+              expr: 'pve_up{id="node/pve-01"}'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [1], type: lt }
+
+      - uid: pve-core-guest-down
+        title: "ProxmoxCoreGuestDown"
+        condition: C
+        for: 2m
+        noDataState: Alerting
+        execErrState: Error
+        labels:
+          severity: critical
+        annotations:
+          summary: "Proxmox guest {{ $labels.id }} is down"
+          description: "Always-on Proxmox guest {{ $labels.id }} has been stopped or unreachable for >2 minutes (excludes lxc/150 mc-01)."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: victoriametrics
+            model:
+              expr: 'pve_up{id=~"lxc/110|lxc/111|lxc/121|lxc/125|lxc/126|lxc/127|lxc/130|qemu/140"}'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [1], type: lt }
+
+      - uid: pve-host-memory-pressure
+        title: "ProxmoxHostMemoryPressure"
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: warning
+        annotations:
+          summary: "Proxmox host pve-01 RAM usage > 85%"
+          description: "pve-01 (8 GB physical RAM) has exceeded 85% RAM usage. Risk of swap thrashing or OOM kills."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: victoriametrics
+            model:
+              expr: '(pve_memory_usage_bytes{id="node/pve-01"} / pve_memory_size_bytes{id="node/pve-01"}) * 100'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [85], type: gt }
+
+      - uid: pve-storage-high
+        title: "ProxmoxStorageUsageHigh"
+        condition: C
+        for: 15m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: warning
+        annotations:
+          summary: "Proxmox storage {{ $labels.id }} > 80% full"
+          description: "Storage pool {{ $labels.id }} is over 80% capacity."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: victoriametrics
+            model:
+              expr: '(pve_disk_usage_bytes{id=~"storage/pve-01/.*"} / pve_disk_size_bytes{id=~"storage/pve-01/.*"}) * 100'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [80], type: gt }
+
+      - uid: pve-storage-critical
+        title: "ProxmoxStorageUsageCritical"
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: critical
+        annotations:
+          summary: "Proxmox storage {{ $labels.id }} > 90% full"
+          description: "Storage pool {{ $labels.id }} is critically full (>90%)."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: victoriametrics
+            model:
+              expr: '(pve_disk_usage_bytes{id=~"storage/pve-01/.*"} / pve_disk_size_bytes{id=~"storage/pve-01/.*"}) * 100'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [90], type: gt }
+
+      - uid: pve-critical-storage-offline
+        title: "ProxmoxCriticalStorageOffline"
+        condition: C
+        for: 2m
+        noDataState: Alerting
+        execErrState: Error
+        labels:
+          severity: critical
+        annotations:
+          summary: "Critical Proxmox storage {{ $labels.id }} is offline"
+          description: "Storage {{ $labels.id }} is reported inactive by Proxmox."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: victoriametrics
+            model:
+              expr: 'pve_up{id=~"storage/pve-01/(local|local-lvm|ReadyNAS)"}'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [1], type: lt }

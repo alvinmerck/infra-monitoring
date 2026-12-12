@@ -1,0 +1,150 @@
+// ============================================================================
+// Grafana Alloy Configuration (CT 127 — observability / 10.128.53.11)
+// Receives Omada SDN / Proxmox / ReadyNAS Syslog (UDP & TCP 514 -> 1514)
+// and local Docker container logs, forwarding to VictoriaLogs.
+// ============================================================================
+
+// Shared syslog relabel rules
+loki.relabel "syslog" {
+  forward_to = []
+
+  rule {
+    source_labels = ["__syslog_message_hostname"]
+    target_label  = "host"
+  }
+  rule {
+    source_labels = ["__syslog_message_severity"]
+    target_label  = "severity"
+  }
+  rule {
+    source_labels = ["__syslog_message_facility"]
+    target_label  = "facility"
+  }
+  rule {
+    source_labels = ["__syslog_message_app_name"]
+    target_label  = "app"
+  }
+  rule {
+    source_labels = ["__syslog_connection_ip_address"]
+    target_label  = "source_ip"
+  }
+}
+
+// Omada SDN Syslog — UDP (Primary: ER7206, OC200, Switches, EAP670)
+// Uses "raw" format so multi-line batched UDP packets from Omada APs (EAP670)
+// ingest cleanly without RFC 3164 parser warnings on continuation lines.
+loki.source.syslog "syslog_udp" {
+  listener {
+    address       = "0.0.0.0:1514"
+    protocol      = "udp"
+    syslog_format = "raw"
+    idle_timeout  = "60s"
+    labels        = { job = "omada", protocol = "udp" }
+  }
+  relabel_rules = loki.relabel.syslog.rules
+  forward_to    = [loki.process.syslog_enrich.receiver]
+}
+
+// Syslog — TCP (Optional for Omada TCP or Proxmox/Linux rsyslog relays)
+loki.source.syslog "syslog_tcp" {
+  listener {
+    address       = "0.0.0.0:1514"
+    protocol      = "tcp"
+    syslog_format = "raw"
+    idle_timeout  = "60s"
+    labels        = { job = "omada", protocol = "tcp" }
+  }
+  relabel_rules = loki.relabel.syslog.rules
+  forward_to    = [loki.process.syslog_enrich.receiver]
+}
+
+// Enrich Omada security, availability, and DHCP events with structured labels
+loki.process "syslog_enrich" {
+  // Drop empty / null-byte (\u0000) padding lines from Omada AP UDP batches
+  stage.drop {
+    expression          = "^(\\x00|\\s)*$"
+    drop_counter_reason = "empty_or_null_syslog"
+  }
+
+  // TCP SYN Flood drops
+  stage.match {
+    selector = "{job=\"omada\"} |= \"Detected TCP SYN packets attack\""
+
+    stage.regex {
+      expression = "Detected TCP SYN packets attack and dropped (?P<dropped_packets>\\d+) packets"
+    }
+    stage.static_labels {
+      values = { event_type = "syn_attack" }
+    }
+  }
+
+  // Gateway / switch / AP disconnect & reconnect
+  stage.match {
+    selector = "{job=\"omada\"} |= \"was disconnected\""
+    stage.static_labels {
+      values = { event_type = "device_disconnect" }
+    }
+  }
+
+  stage.match {
+    selector = "{job=\"omada\"} |= \"was reconnected\""
+    stage.static_labels {
+      values = { event_type = "device_reconnect" }
+    }
+  }
+
+  // WAN link down
+  stage.match {
+    selector = "{job=\"omada\"} |= \"is down\""
+    stage.static_labels {
+      values = { event_type = "wan_down" }
+    }
+  }
+
+  // DHCP server lease allocations
+  stage.match {
+    selector = "{job=\"omada\"} |= \"DHCP Server allocated IP address\""
+
+    stage.regex {
+      expression = "allocated IP address (?P<client_ip>[0-9\\.]+) for the client\\[MAC: (?P<client_mac>[0-9a-fA-F\\:\\-]+)\\]"
+    }
+    stage.static_labels {
+      values = { event_type = "dhcp_lease" }
+    }
+  }
+
+  forward_to = [loki.write.victorialogs.receiver]
+}
+
+// Collect local Docker container logs on CT 127
+discovery.docker "local" {
+  host = "unix:///var/run/docker.sock"
+}
+
+discovery.relabel "docker_logs" {
+  targets = discovery.docker.local.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+  rule {
+    replacement  = "observability"
+    target_label = "host"
+  }
+}
+
+loki.source.docker "local_containers" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.docker_logs.output
+  labels     = { job = "docker" }
+  forward_to = [loki.write.victorialogs.receiver]
+}
+
+// Ship all log streams to VictoriaLogs (Loki push API)
+loki.write "victorialogs" {
+  endpoint {
+    url = "http://victorialogs:9428/insert/loki/api/v1/push"
+  }
+}

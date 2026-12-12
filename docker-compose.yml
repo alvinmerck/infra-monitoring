@@ -1,92 +1,159 @@
-version: "3.8"
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
 
 services:
   # ============================================================================
-  # Log Aggregation: Grafana Loki
-  # Stores syslog and events on the ReadyNAS 10TB NFS mount
+  # Metrics Backend: VictoriaMetrics (Single-Node)
+  # Drop-in Prometheus replacement — scrapes targets directly via scrape.yml
+  # Hot TSDB stored on CT 127 mp0 (/var/lib/observability, local-lvm, backup=0)
   # ============================================================================
-  loki:
-    image: grafana/loki:latest
-    container_name: loki
+  victoriametrics:
+    image: victoriametrics/victoria-metrics:latest
+    container_name: victoriametrics
     restart: unless-stopped
-    command: -config.file=/etc/loki/local-config.yaml
+    mem_limit: 384m
+    logging: *default-logging
+    command:
+      - "--storageDataPath=/victoria-metrics-data"
+      - "--retentionPeriod=${VM_RETENTION_PERIOD:-90d}"
+      - "--promscrape.config=/etc/victoriametrics/scrape.yml"
+      - "--selfScrapeInterval=30s"
+      - "--memory.allowedPercent=60"
     volumes:
-      - ./loki/loki-config.yml:/etc/loki/local-config.yaml:ro
-      - ${LOKI_STORAGE_DIR:-/mnt/nas-monitoring/loki}:/loki
+      - ${OBS_HOT_DATA_DIR:-/var/lib/observability}/victoriametrics:/victoria-metrics-data
+      - ./victoriametrics/scrape.yml:/etc/victoriametrics/scrape.yml:ro
+      - ./victoriametrics/secrets:/etc/victoriametrics/secrets:ro
     ports:
-      - "3100:3100"
+      - "8428:8428"
     networks:
-      - monitoring
+      - observability
 
   # ============================================================================
-  # Syslog Ingestion: Grafana Promtail
-  # Receives Omada SDN Syslog on UDP/TCP Port 514 and streams to Loki
+  # Logs Backend: VictoriaLogs
+  # Lightweight full-text log store with Loki push API compatibility
+  # Hot logs stored on CT 127 mp0 (/var/lib/observability, local-lvm, backup=0)
   # ============================================================================
-  promtail:
-    image: grafana/promtail:latest
-    container_name: promtail
+  victorialogs:
+    image: victoriametrics/victoria-logs:latest
+    container_name: victorialogs
     restart: unless-stopped
-    command: -config.file=/etc/promtail/config.yml
+    mem_limit: 256m
+    logging: *default-logging
+    command:
+      - "--storageDataPath=/victoria-logs-data"
+      - "--retentionPeriod=${VL_RETENTION_PERIOD:-60d}"
+      - "--retention.maxDiskSpaceUsageBytes=${VL_MAX_DISK_USAGE:-10GiB}"
+      - "--memory.allowedPercent=60"
     volumes:
-      - ./promtail/promtail-config.yml:/etc/promtail/config.yml:ro
-      - /var/log:/var/log:ro
+      - ${OBS_HOT_DATA_DIR:-/var/lib/observability}/victorialogs:/victoria-logs-data
+    ports:
+      - "9428:9428"
+    networks:
+      - observability
+
+  # ============================================================================
+  # Log Collector: Grafana Alloy
+  # Receives Omada/Proxmox/ReadyNAS RFC 3164 Syslog on UDP/TCP 514 + Docker logs
+  # and ships structured streams to VictoriaLogs (/insert/loki/api/v1/push)
+  # ============================================================================
+  alloy:
+    image: dhi.io/alloy:1
+    container_name: alloy
+    restart: unless-stopped
+    mem_limit: 192m
+    logging: *default-logging
+    group_add:
+      - "${DOCKER_GID:-999}"
+    command:
+      - "run"
+      - "--stability.level=experimental"
+      - "--server.http.listen-addr=0.0.0.0:12345"
+      - "--storage.path=/var/lib/alloy/data"
+      - "/etc/alloy/config.alloy"
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - ${OBS_HOT_DATA_DIR:-/var/lib/observability}/alloy:/var/lib/alloy/data
+      - /var/run/docker.sock:/var/run/docker.sock:ro
     ports:
       - "514:1514/udp"
       - "514:1514/tcp"
+      - "12345:12345"
     depends_on:
-      - loki
+      - victorialogs
     networks:
-      - monitoring
+      - observability
 
   # ============================================================================
-  # Time-Series Metrics: Prometheus
-  # Long-term TSDB storage mounted to ReadyNAS 10TB NFS
+  # Proxmox VE Exporter
+  # Scrapes pve-01 (10.128.42.10), all VMs/LXCs, and storage pools via PVE API
   # ============================================================================
-  prometheus:
-    image: prom/prometheus:latest
-    container_name: prometheus
+  pve-exporter:
+    image: prompve/prometheus-pve-exporter:latest
+    container_name: pve-exporter
     restart: unless-stopped
-    command:
-      - "--config.file=/etc/prometheus/prometheus.yml"
-      - "--storage.tsdb.path=/prometheus"
-      - "--storage.tsdb.retention.time=${PROMETHEUS_RETENTION_TIME:-365d}"
-      - "--storage.tsdb.wal-compression"
-      - "--web.enable-lifecycle"
-    volumes:
-      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ${PROMETHEUS_STORAGE_DIR:-/mnt/nas-monitoring/prometheus}:/prometheus
+    mem_limit: 96m
+    logging: *default-logging
+    environment:
+      - PVE_USER=${PVE_USER:-monitoring@pve}
+      - PVE_TOKEN_NAME=${PVE_TOKEN_NAME:-exporter}
+      - PVE_TOKEN_VALUE=${PVE_TOKEN_VALUE}
+      - PVE_VERIFY_SSL=${PVE_VERIFY_SSL:-false}
     ports:
-      - "9090:9090"
+      - "9221:9221"
     networks:
-      - monitoring
+      - observability
 
   # ============================================================================
   # Omada SDN Exporter
-  # Scrapes ER7206, switches, APs, and client telemetry from the OC200 API
+  # Scrapes ER7206, switches, EAP670, and client telemetry from OC200 (10.128.42.2)
   # ============================================================================
   omada-exporter:
-    image: chrivers/omada-exporter:latest
+    image: rcooler/omada_exporter:latest
     container_name: omada-exporter
     restart: unless-stopped
+    mem_limit: 96m
+    logging: *default-logging
     environment:
       - OMADA_HOST=${OMADA_HOST:-https://10.128.42.2:443}
       - OMADA_SITE=${OMADA_SITE:-WHENHOF}
       - OMADA_USER=${OMADA_USER}
       - OMADA_PASS=${OMADA_PASS}
       - OMADA_INSECURE=${OMADA_INSECURE:-true}
+      - OMADA_CLIENT_ID=${OMADA_CLIENT_ID:-}
+      - OMADA_SECRET_ID=${OMADA_SECRET_ID:-}
     ports:
       - "9202:9202"
     networks:
-      - monitoring
+      - observability
 
   # ============================================================================
-  # Host System Metrics: Node Exporter
-  # Exposes CPU, RAM, disk I/O, and network stats for 10.128.53.10
+  # Optional SNMP Exporter (ReadyNAS 314 & Omada switches/AP)
+  # Start with: docker compose --profile snmp up -d
+  # ============================================================================
+  snmp-exporter:
+    image: prom/snmp-exporter:latest
+    container_name: snmp-exporter
+    profiles: ["snmp"]
+    restart: unless-stopped
+    mem_limit: 96m
+    logging: *default-logging
+    ports:
+      - "9116:9116"
+    networks:
+      - observability
+
+  # ============================================================================
+  # Local Host Metrics: Node Exporter (CT 127 / 10.128.53.11)
   # ============================================================================
   node-exporter:
-    image: prom/node-exporter:latest
+    image: dhi.io/node-exporter:1-alpine
     container_name: node-exporter
     restart: unless-stopped
+    mem_limit: 64m
+    logging: *default-logging
     command:
       - "--path.procfs=/host/proc"
       - "--path.rootfs=/rootfs"
@@ -99,31 +166,94 @@ services:
     ports:
       - "9100:9100"
     networks:
-      - monitoring
+      - observability
 
   # ============================================================================
-  # Unified Dashboard: Grafana
-  # Visualizes both Prometheus metrics and Loki logs on a single pane of glass
+  # Local Container Metrics: cAdvisor (CT 127 / 10.128.53.11)
+  # ============================================================================
+  cadvisor:
+    image: ghcr.io/google/cadvisor:latest
+    container_name: cadvisor
+    restart: unless-stopped
+    mem_limit: 128m
+    logging: *default-logging
+    command:
+      - "--docker_only=true"
+      - "--housekeeping_interval=30s"
+      - "--disable_metrics=advtcp,cpu_topology,cpuset,hugetlb,memory_numa,process,referenced_memory,resctrl,sched,tcp,udp"
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    ports:
+      - "8081:8080"
+    networks:
+      - observability
+
+  # ============================================================================
+  # Service Availability & Status Page: Uptime Kuma v2
+  # SQLite DB kept on rootfs (./data/uptime-kuma) -> backed up nightly
+  # ============================================================================
+  uptime-kuma:
+    image: dhi.io/uptime-kuma:2
+    container_name: uptime-kuma
+    restart: unless-stopped
+    mem_limit: 256m
+    logging: *default-logging
+    environment:
+      - TZ=${TZ:-Pacific/Auckland}
+    volumes:
+      - ./data/uptime-kuma:/app/data
+    ports:
+      - "3001:3001"
+    networks:
+      - observability
+
+  # ============================================================================
+  # Unified Frontend & Alerting: Grafana (Provisioned as Code)
+  # Datasources, dashboards, contact points (Discord + SMTP), and alert rules
+  # are mounted read-only from ./grafana/provisioning/
   # ============================================================================
   grafana:
-    image: grafana/grafana:latest
+    # DHI runs as non-root UID 65532 and omits the shell entrypoint (so GF_INSTALL_PLUGINS
+    # is not auto-executed; plugins persist in ./data/grafana/plugins).
+    image: dhi.io/grafana:13
     container_name: grafana
     restart: unless-stopped
+    mem_limit: 384m
+    logging: *default-logging
     environment:
+      - TZ=${TZ:-Pacific/Auckland}
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
       - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
-      - GF_SERVER_ROOT_URL=${GRAFANA_SERVER_ROOT_URL:-http://localhost:3000/}
+      - GF_SERVER_ROOT_URL=${GRAFANA_SERVER_ROOT_URL:-http://10.128.53.11:3000/}
+      - GF_INSTALL_PLUGINS=victoriametrics-logs-datasource
       - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_ANALYTICS_REPORTING_ENABLED=false
+      # SMTP Email Alerting
+      - GF_SMTP_ENABLED=${SMTP_ENABLED:-true}
+      - GF_SMTP_HOST=${SMTP_HOST}
+      - GF_SMTP_USER=${SMTP_USER}
+      - GF_SMTP_PASSWORD=${SMTP_PASSWORD}
+      - GF_SMTP_FROM_ADDRESS=${SMTP_FROM_ADDRESS}
+      - GF_SMTP_FROM_NAME=${SMTP_FROM_NAME:-WHENHOF Alerts}
+      # Alert Contact Point Secrets (referenced in grafana/provisioning/alerting/)
+      - DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL}
+      - ALERT_EMAIL_TO=${ALERT_EMAIL_TO}
     volumes:
+      - ./data/grafana:/var/lib/grafana
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./data/grafana:/var/lib/grafana  # Kept on local SSD for fast SQLite transactions
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports:
       - "3000:3000"
     depends_on:
-      - loki
-      - prometheus
+      - victoriametrics
+      - victorialogs
     networks:
-      - monitoring
+      - observability
 
 networks:
-  monitoring:
+  observability:
     driver: bridge

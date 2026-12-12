@@ -1,0 +1,217 @@
+global:
+  scrape_interval: 30s
+  scrape_timeout: 10s
+
+scrape_configs:
+  # ============================================================================
+  # Observability Stack Self-Monitoring (CT 127)
+  # ============================================================================
+  - job_name: "victorialogs"
+    static_configs:
+      - targets: ["victorialogs:9428"]
+        labels:
+          host: "observability"
+          vmid: "127"
+
+  - job_name: "alloy"
+    static_configs:
+      - targets: ["alloy:12345"]
+        labels:
+          host: "observability"
+          vmid: "127"
+
+  # ============================================================================
+  # Omada SDN Controller Exporter (OC200 @ 10.128.42.2)
+  # Requires 10.128.53.11 in Omada ACL Rule #8 IP Group
+  # ============================================================================
+  - job_name: "omada"
+    scrape_interval: 30s
+    scrape_timeout: 15s
+    static_configs:
+      - targets: ["omada-exporter:9202"]
+        labels:
+          site: "WHENHOF"
+          environment: "production"
+
+  # ============================================================================
+  # Proxmox VE API Exporter (pve-01 @ 10.128.42.10)
+  # Monitors node CPU/RAM/swap, all VMs & LXCs (110,111,121,125,126,127,130,140,150),
+  # and storage pools (local, local-lvm, ReadyNAS, WDMyCloud)
+  # Requires 10.128.53.11 in Omada ACL Rule #8 IP Group
+  # ============================================================================
+  - job_name: "proxmox"
+    scrape_interval: 30s
+    scrape_timeout: 20s
+    metrics_path: /pve
+    params:
+      module: [default]
+      cluster: ["1"]
+      node: ["1"]
+    static_configs:
+      - targets:
+          - "10.128.42.10"
+        labels:
+          host: "pve-01"
+          vlan: "1"
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: "pve-exporter:9221"
+
+  # ============================================================================
+  # Linux Host & LXC System Metrics (Node Exporter :9100)
+  # Cross-VLAN scrapes require 10.128.53.11 in Omada ACL Rule #8 IP Group
+  # ============================================================================
+  - job_name: "node_exporter"
+    static_configs:
+      # Local Observability Host (CT 127)
+      - targets: ["node-exporter:9100"]
+        labels:
+          host: "observability"
+          vmid: "127"
+          ip: "10.128.53.11"
+          vlan: "53"
+          role: "observability"
+
+      # Proxmox Hypervisor Host (Intel NUC)
+      - targets: ["10.128.42.10:9100"]
+        labels:
+          host: "pve-01"
+          ip: "10.128.42.10"
+          vlan: "1"
+          role: "hypervisor"
+
+      # Core DNS Nodes (VLAN 53)
+      - targets: ["10.128.53.2:9100"]
+        labels:
+          host: "core-infra-01"
+          vmid: "110"
+          ip: "10.128.53.2"
+          vlan: "53"
+          role: "dns"
+
+      - targets: ["10.128.53.3:9100"]
+        labels:
+          host: "core-infra-02"
+          vmid: "111"
+          ip: "10.128.53.3"
+          vlan: "53"
+          role: "dns"
+
+      # Core Infra / Nginx Proxy Manager (CT 125, VLAN 53)
+      - targets: ["10.128.53.10:9100"]
+        labels:
+          host: "infra-services"
+          vmid: "125"
+          ip: "10.128.53.10"
+          vlan: "53"
+          role: "proxy"
+
+      # Media / Servarr Stack (VLAN 3)
+      - targets: ["10.128.3.5:9100"]
+        labels:
+          host: "servarr-02"
+          vmid: "121"
+          ip: "10.128.3.5"
+          vlan: "3"
+          role: "media"
+
+      # Plex Media Server w/ iGPU (VLAN 20)
+      - targets: ["10.128.20.4:9100"]
+        labels:
+          host: "plex-lxc"
+          vmid: "130"
+          ip: "10.128.20.4"
+          vlan: "20"
+          role: "media"
+
+      # MCP Services Host (CT 126, VLAN 1)
+      # Uncomment after installing prometheus-node-exporter on 10.128.42.15
+      # - targets: ["10.128.42.15:9100"]
+      #   labels:
+      #     host: "mcp-services"
+      #     vmid: "126"
+      #     ip: "10.128.42.15"
+      #     vlan: "1"
+      #     role: "mcp"
+
+      # Game Server (CT 150, VLAN 2) — intentionally monitored via pve-exporter only;
+      # VLAN 53 -> VLAN 2 is blocked by Omada ACL Rule #11.
+
+  # ============================================================================
+  # Docker Container Metrics (cAdvisor :8081)
+  # ============================================================================
+  - job_name: "cadvisor"
+    scrape_interval: 60s
+    static_configs:
+      - targets: ["cadvisor:8080"]
+        labels:
+          host: "observability"
+          vmid: "127"
+          ip: "10.128.53.11"
+      - targets: ["10.128.53.2:8081"]
+        labels:
+          host: "core-infra-01"
+          vmid: "110"
+      - targets: ["10.128.53.3:8081"]
+        labels:
+          host: "core-infra-02"
+          vmid: "111"
+      - targets: ["10.128.53.10:8081"]
+        labels:
+          host: "infra-services"
+          vmid: "125"
+      - targets: ["10.128.3.5:8081"]
+        labels:
+          host: "servarr-02"
+          vmid: "121"
+      # Uncomment if cAdvisor is deployed on mcp-services (CT 126)
+      # - targets: ["10.128.42.15:8081"]
+      #   labels:
+      #     host: "mcp-services"
+      #     vmid: "126"
+
+  # ============================================================================
+  # Optional: Home Assistant OS VM (VM 140 - haos-vm @ 10.128.20.6)
+  #   1. Enable `prometheus:` in Home Assistant configuration.yaml
+  #   2. Save a Long-Lived Access Token to ./victoriametrics/secrets/hass_token
+  #   3. Uncomment below and reload: curl -X POST http://10.128.53.11:8428/-/reload
+  # ============================================================================
+  # - job_name: "homeassistant"
+  #   scrape_interval: 60s
+  #   metrics_path: /api/prometheus
+  #   authorization:
+  #     type: Bearer
+  #     credentials_file: /etc/victoriametrics/secrets/hass_token
+  #   static_configs:
+  #     - targets: ["10.128.20.6:8123"]
+  #       labels:
+  #         host: "haos-vm"
+  #         vmid: "140"
+  #         vlan: "20"
+
+  # ============================================================================
+  # Optional: ReadyNAS 314 & Omada SNMPv2c (start compose with --profile snmp)
+  # ============================================================================
+  # - job_name: "snmp_infra"
+  #   scrape_interval: 60s
+  #   static_configs:
+  #     - targets:
+  #         - "10.128.3.2"    # netgear-readynas314-ampnas
+  #         - "10.128.42.4"   # WHENHOFSG2210MP
+  #         - "10.128.42.5"   # WHENHOFSG2008P
+  #         - "10.128.42.8"   # WHENHOFEAP670
+  #   metrics_path: /snmp
+  #   params:
+  #     auth: [public_v2]
+  #     module: [if_mib]
+  #   relabel_configs:
+  #     - source_labels: [__address__]
+  #       target_label: __param_target
+  #     - source_labels: [__param_target]
+  #       target_label: instance
+  #     - target_label: __address__
+  #       replacement: "snmp-exporter:9116"
