@@ -354,3 +354,181 @@ groups:
               expression: A
               conditions:
                 - evaluator: { params: [1], type: lt }
+
+  # ============================================================================
+  # Reboot & Package Update Alerts (from infra-security whenhof-update-metrics)
+  # ============================================================================
+  - orgId: 1
+    name: update_alerts
+    folder: Infrastructure
+    interval: 15m
+    rules:
+      - uid: host-reboot-required
+        title: "HostRebootRequired"
+        condition: C
+        for: 1h
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: warning
+          category: updates
+        annotations:
+          summary: "Reboot required on {{ $labels.host }}"
+          description: "{{ $labels.host }} ({{ $labels.instance }}) has /var/run/reboot-required or a newer installed Proxmox kernel awaiting reboot."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 900, to: 0 }
+            datasourceUid: victoriametrics
+            model:
+              expr: "whenhof_reboot_required"
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [0], type: gt }
+
+      - uid: proxmox-full-upgrade-available
+        title: "ProxmoxFullUpgradeAvailable"
+        condition: C
+        for: 1h
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: warning
+          category: updates
+        annotations:
+          summary: "Proxmox full-upgrade available on {{ $labels.host }}"
+          description: "{{ $values.A.Value }} Proxmox package(s) are pending on {{ $labels.host }}. Review the changelog and run 'apt update && apt full-upgrade' when convenient."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 900, to: 0 }
+            datasourceUid: victoriametrics
+            model:
+              expr: 'whenhof_apt_upgrades_pending{type="proxmox"}'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [0], type: gt }
+
+      - uid: host-pending-security-updates
+        title: "HostPendingSecurityUpdates"
+        condition: C
+        for: 48h
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: warning
+          category: updates
+        annotations:
+          summary: "Pending Debian security updates on {{ $labels.host }}"
+          description: "{{ $values.A.Value }} Debian-Security package(s) have remained pending on {{ $labels.host }} for over 48 hours. Check /var/log/unattended-upgrades/."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 900, to: 0 }
+            datasourceUid: victoriametrics
+            model:
+              expr: 'whenhof_apt_upgrades_pending{type="security"}'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [0], type: gt }
+
+  # ============================================================================
+  # Security & Login Alerts (from Alloy log-derived counters in VictoriaMetrics)
+  # ============================================================================
+  - orgId: 1
+    name: security_alerts
+    folder: Infrastructure
+    interval: 1m
+    rules:
+      - uid: host-ssh-login
+        title: "HostSSHLogin"
+        condition: C
+        for: 0s
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: info
+          category: security_login
+        annotations:
+          summary: "SSH login on {{ $labels.target_host }} ({{ $labels.ssh_user }} from {{ $labels.client_ip }})"
+          description: "Accepted {{ $labels.auth_method }} SSH login for user '{{ $labels.ssh_user }}' on {{ $labels.target_host }} ({{ $labels.source_ip }}) from {{ $labels.client_ip }}."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: victoriametrics
+            model:
+              expr: "increase(whenhof_ssh_login_total[2m])"
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [0], type: gt }
+
+      - uid: pve-webui-login
+        title: "ProxmoxWebUILogin"
+        condition: C
+        for: 0s
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: info
+          category: security_login
+        annotations:
+          summary: "Proxmox UI login on {{ $labels.target_host }} ({{ $labels.pve_user }})"
+          description: "Successful Proxmox Web UI / ticket authentication for '{{ $labels.pve_user }}' on {{ $labels.target_host }}."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: victoriametrics
+            model:
+              expr: "increase(whenhof_pve_ui_login_total[2m])"
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [0], type: gt }
+
+      - uid: ssh-auth-failure-spike
+        title: "SSHAuthFailureSpike"
+        condition: C
+        for: 0s
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: warning
+          category: security
+        annotations:
+          summary: "SSH auth failures on {{ $labels.target_host }} ({{ $values.A.Value }} in 5m)"
+          description: "{{ $values.A.Value }} failed SSH authentication attempts detected on {{ $labels.target_host }} ({{ $labels.source_ip }}) in the last 5 minutes. Inspect VictoriaLogs: job:linux-security AND event_type:ssh_auth_failure"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: victoriametrics
+            model:
+              expr: "increase(whenhof_ssh_auth_failure_total[5m])"
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [5], type: gte }

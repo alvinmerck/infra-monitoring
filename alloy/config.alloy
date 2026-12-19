@@ -28,6 +28,84 @@ loki.relabel "syslog" {
     source_labels = ["__syslog_connection_ip_address"]
     target_label  = "source_ip"
   }
+  // Route syslog sources to distinct jobs (Omada vs Linux hosts vs ReadyNAS)
+  rule {
+    source_labels = ["__syslog_connection_ip_address"]
+    regex         = "10\\.128\\.42\\.(1|2|4|5|8)"
+    target_label  = "job"
+    replacement   = "omada"
+  }
+  rule {
+    source_labels = ["__syslog_connection_ip_address"]
+    regex         = "(10\\.128\\.(42\\.10|42\\.15|53\\.[0-9]+|3\\.5|20\\.4|2\\.10)|127\\.0\\.0\\.1|172\\.(1[6-9]|2[0-9]|3[0-1])\\.[0-9]+\\.[0-9]+)"
+    target_label  = "job"
+    replacement   = "linux-security"
+  }
+  rule {
+    source_labels = ["__syslog_connection_ip_address"]
+    regex         = "10\\.128\\.3\\.2"
+    target_label  = "job"
+    replacement   = "readynas"
+  }
+  // Map static host IPs to friendly target_host (avoids scrape.yml host="observability" collision)
+  rule {
+    source_labels = ["__syslog_connection_ip_address"]
+    target_label  = "target_host"
+  }
+  rule {
+    source_labels = ["__syslog_connection_ip_address"]
+    regex         = "10\\.128\\.42\\.10"
+    target_label  = "target_host"
+    replacement   = "pve-01"
+  }
+  rule {
+    source_labels = ["__syslog_connection_ip_address"]
+    regex         = "10\\.128\\.42\\.15"
+    target_label  = "target_host"
+    replacement   = "mcp-services"
+  }
+  rule {
+    source_labels = ["__syslog_connection_ip_address"]
+    regex         = "10\\.128\\.53\\.2"
+    target_label  = "target_host"
+    replacement   = "core-infra-01"
+  }
+  rule {
+    source_labels = ["__syslog_connection_ip_address"]
+    regex         = "10\\.128\\.53\\.3"
+    target_label  = "target_host"
+    replacement   = "core-infra-02"
+  }
+  rule {
+    source_labels = ["__syslog_connection_ip_address"]
+    regex         = "10\\.128\\.53\\.10"
+    target_label  = "target_host"
+    replacement   = "infra-services"
+  }
+  rule {
+    source_labels = ["__syslog_connection_ip_address"]
+    regex         = "(10\\.128\\.53\\.11|127\\.0\\.0\\.1|172\\.(1[6-9]|2[0-9]|3[0-1])\\.[0-9]+\\.[0-9]+)"
+    target_label  = "target_host"
+    replacement   = "observability"
+  }
+  rule {
+    source_labels = ["__syslog_connection_ip_address"]
+    regex         = "10\\.128\\.3\\.5"
+    target_label  = "target_host"
+    replacement   = "servarr-02"
+  }
+  rule {
+    source_labels = ["__syslog_connection_ip_address"]
+    regex         = "10\\.128\\.20\\.4"
+    target_label  = "target_host"
+    replacement   = "plex-lxc"
+  }
+  rule {
+    source_labels = ["__syslog_connection_ip_address"]
+    regex         = "10\\.128\\.2\\.10"
+    target_label  = "target_host"
+    replacement   = "mc-01"
+  }
 }
 
 // Omada SDN Syslog — UDP (Primary: ER7206, OC200, Switches, EAP670)
@@ -110,6 +188,91 @@ loki.process "syslog_enrich" {
     }
     stage.static_labels {
       values = { event_type = "dhcp_lease" }
+    }
+  }
+
+  // Refine target_host from RFC 3164 raw header when present (optional PRI prefix)
+  stage.match {
+    selector = "{job=\"linux-security\"}"
+
+    stage.regex {
+      expression = "^(?:<\\d+>)?[A-Z][a-z]{2}\\s+\\d+\\s+[0-9:]+\\s+(?P<target_host>[a-zA-Z0-9._-]+)\\s+"
+    }
+    stage.labels {
+      values = { target_host = "" }
+    }
+  }
+
+  // Successful SSH logins (matches sshd & Debian 13 sshd-session) -> VictoriaLogs + Prometheus counter
+  stage.match {
+    selector = "{job=\"linux-security\"} |~ \"Accepted (publickey|password|keyboard-interactive) for \""
+
+    stage.regex {
+      expression = "Accepted (?P<auth_method>\\S+) for (?P<ssh_user>\\S+) from (?P<client_ip>[0-9a-fA-F\\.:]+)"
+    }
+    stage.labels {
+      values = {
+        auth_method = "",
+        ssh_user    = "",
+        client_ip   = "",
+      }
+    }
+    stage.static_labels {
+      values = { event_type = "ssh_login" }
+    }
+    stage.metrics {
+      metric.counter {
+        name              = "ssh_login_total"
+        prefix            = "whenhof_"
+        description       = "Total successful SSH logins across WHENHOF Linux hosts"
+        match_all         = true
+        action            = "inc"
+        max_idle_duration = "24h"
+      }
+    }
+  }
+
+  // Failed SSH authentication attempts -> VictoriaLogs + Prometheus counter (no client_ip label to bound cardinality)
+  stage.match {
+    selector = "{job=\"linux-security\"} |~ \"(Failed (password|publickey)|Invalid user|Connection closed by authenticating user|maximum authentication attempts exceeded)\""
+
+    stage.static_labels {
+      values = { event_type = "ssh_auth_failure" }
+    }
+    stage.metrics {
+      metric.counter {
+        name              = "ssh_auth_failure_total"
+        prefix            = "whenhof_"
+        description       = "Total failed SSH authentication attempts across WHENHOF Linux hosts"
+        match_all         = true
+        action            = "inc"
+        max_idle_duration = "24h"
+      }
+    }
+  }
+
+  // Proxmox Web UI logins (when pvedaemon auth messages are forwarded from pve-01)
+  stage.match {
+    selector = "{job=\"linux-security\"} |= \"successful auth for user\""
+
+    stage.regex {
+      expression = "successful auth for user '(?P<pve_user>[^']+)'"
+    }
+    stage.labels {
+      values = { pve_user = "" }
+    }
+    stage.static_labels {
+      values = { event_type = "pve_ui_login" }
+    }
+    stage.metrics {
+      metric.counter {
+        name              = "pve_ui_login_total"
+        prefix            = "whenhof_"
+        description       = "Total successful Proxmox Web UI / API logins on pve-01"
+        match_all         = true
+        action            = "inc"
+        max_idle_duration = "24h"
+      }
     }
   }
 

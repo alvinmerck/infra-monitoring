@@ -16,3 +16,16 @@ policies:
       - receiver: email-alerts
         matchers:
           - severity = critical
+      # Update & reboot reminders repeat once every 24h instead of every 4h
+      - receiver: discord-alerts
+        matchers:
+          - category = updates
+        repeat_interval: 24h
+      # Fast Discord notifications on every SSH / Proxmox UI login
+      - receiver: discord-alerts
+        matchers:
+          - category = security_login
+        group_by: ["alertname", "target_host", "ssh_user", "client_ip", "pve_user"]
+        group_wait: 5s
+        group_interval: 1m
+        repeat_interval: 1h
