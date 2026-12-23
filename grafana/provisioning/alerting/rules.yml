@@ -444,6 +444,33 @@ groups:
               conditions:
                 - evaluator: { params: [0], type: gt }
 
+      - uid: nightly-maintenance-failure
+        title: "NightlyMaintenanceFailure"
+        condition: C
+        for: 0s
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: warning
+          category: updates
+        annotations:
+          summary: "Nightly LXC/Docker maintenance failed or rolled back on pve-01"
+          description: "The 04:00 nightly maintenance run reported a failure or automatic rollback (whenhof_maintenance_last_success=0). Inspect /var/log/whenhof-maintenance.log on pve-01."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 900, to: 0 }
+            datasourceUid: victoriametrics
+            model:
+              expr: "whenhof_maintenance_last_success"
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [1], type: lt }
+
   # ============================================================================
   # Security & Login Alerts (from Alloy log-derived counters in VictoriaMetrics)
   # ============================================================================
