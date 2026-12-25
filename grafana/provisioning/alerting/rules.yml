@@ -241,7 +241,7 @@ groups:
             relativeTimeRange: { from: 300, to: 0 }
             datasourceUid: victoriametrics
             model:
-              expr: 'pve_up{id=~"lxc/110|lxc/111|lxc/121|lxc/125|lxc/126|lxc/127|lxc/130|qemu/140"}'
+              expr: 'pve_up{id=~"lxc/110|lxc/111|lxc/121|lxc/125|lxc/126|lxc/127|lxc/128|lxc/130|qemu/140"}'
               instant: true
           - refId: C
             datasourceUid: __expr__

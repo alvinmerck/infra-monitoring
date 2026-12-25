@@ -90,6 +90,12 @@ loki.relabel "syslog" {
   }
   rule {
     source_labels = ["__syslog_connection_ip_address"]
+    regex         = "10\\.128\\.53\\.12"
+    target_label  = "target_host"
+    replacement   = "personal-finance"
+  }
+  rule {
+    source_labels = ["__syslog_connection_ip_address"]
     regex         = "10\\.128\\.3\\.5"
     target_label  = "target_host"
     replacement   = "servarr-02"
